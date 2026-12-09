@@ -316,7 +316,7 @@ export function createViewer(canvas, config) {
     // apogee, so the vehicle comes to rest at the far right.
     tour:[{k:'leo',inc:0,laps:2,  ph:'LEO',label:'LEO',                       w:0.8},
           {k:'gto',inc:0,laps:1.5,ph:'GTO',label:'Transfer to GEO',           w:2.0},
-          {k:'geo',inc:0,laps:2,  ph:'GEO',label:'Geostationary orbit',       w:1.8},
+          {k:'geo',inc:0,laps:2,  ph:'GEO',label:'Geostationary orbit',       w:1.8, blend:0.02},   // ease in: GTO arrives at apogee at its slowest and GEO runs flat out, a 6.9x step
           // Back down the transfer ellipse before leaving for the Moon. Two reasons, and the
           // cosmetic one is the stronger: a trans-lunar burn out of GEO starts from 5 R_E drawn,
           // which is a HIGH perigee, and a high perigee is what makes an ellipse look round —
@@ -371,13 +371,14 @@ export function createViewer(canvas, config) {
         if(prev){dx=pk[0]-prev[0];dy=(pk[1]-prev[1])*CT-(pk[2]-prev[2])*ST_;L+=Math.sqrt(dx*dx+dy*dy);}
         Es.push(Ek); cum.push(L); prev=pk; }
       arcs.push({A:A0,sh:sh0,inc:inc0,M0:Ma,M1:Mb,Es:Es,cum:cum,L:L}); sumL+=L; }
-    var sTrue=[], tel=[], burns=[], prog=[], tRun=0, tScr=0;
+    var sTrue=[], tel=[], burns=[], prog=[], starts=[], tRun=0, tScr=0;
     for(i=0;i<arcs.length;i++){
       var ar=arcs[i], A=ar.A, sh=ar.sh,
           st=Math.max(60,Math.round(N*ar.L/sumL)),                           // samples by LENGTH — resolution only
           scr=A.w/sumW,                                                      // share of the run by w — pacing only, exactly as before
           dur=periodDays(sh.a,muE)*(A.half?0.5:A.laps),                      // REAL duration → telemetry t
           q=0, E, M, nu, target, c0, c1, f;
+      starts.push(sTrue.length);
       if(i>0)burns.push({i:sTrue.length,label:A.ph});
       // Intermediate arcs stop one sample SHORT of their end: the next arc starts on exactly that
       // point, so skipping it is what makes the weld seamless rather than doubled. The LAST arc has
@@ -396,6 +397,36 @@ export function createViewer(canvas, config) {
         tel.push({ph:A.ph,label:A.label,body:'earth',r:sh.a*(1-sh.e*sh.e)/(1+sh.e*Math.cos(nu)),a:sh.a,e:sh.e,nu:nu,
                   t:tRun+(M-ar.M0)/(ar.M1-ar.M0)*dur});}
       tScr+=scr; tRun+=dur;}
+    // Ease the speed across a weld carrying `blend`. Screen speed is ds/dt, and ds is near
+    // constant because samples are placed by drawn length — so the speed the eye reads IS 1/dt,
+    // and a step in speed is nothing but a step in the GAP between consecutive samples. Rolling-
+    // average those gaps over a short stretch either side of the weld and the step becomes a ramp.
+    // Averaging over samples is averaging over DISTANCE here, which is what a spatial ramp wants.
+    // Before placement and timing were separated this same filter would have averaged over TIME,
+    // which was wildly uneven in space: it would have smeared the orbit's own motion, not the join.
+    // The window's total is then restored EXACTLY, so no other leg's duration moves and the run
+    // still ends where it ended. Only the shape of the speed curve across the join changes.
+    // The smoothed values are mixed back in under a raised cosine that is 1 at the weld and 0 at
+    // both edges, rather than simply replacing dt inside the window. Replacing it leaves a step at
+    // the window EDGE: the averaging kernel there is one-sided, so it pulls hard toward the
+    // interior and lands well off the untouched sample next to it — measured at 2.9x, which is
+    // trading a visible jump at the weld for a smaller one 80 samples earlier. Under the taper the
+    // edges keep their original gaps exactly and the weld still gets the full smoothing.
+    var dt=[0], a2, b2, rw, i2, j2, lo2, hi2, ks, wg, sumO, sumN, sm2;
+    for(i=1;i<prog.length;i++)dt.push(prog[i]-prog[i-1]);
+    for(i=1;i<arcs.length;i++){
+      if(!arcs[i].A.blend) continue;
+      rw=Math.max(2,Math.round(arcs[i].A.blend*N));
+      a2=Math.max(1,starts[i]-rw); b2=Math.min(dt.length-1,starts[i]+rw);
+      sm2=[]; sumO=0; sumN=0;
+      for(i2=a2;i2<=b2;i2++){
+        lo2=Math.max(a2,i2-rw); hi2=Math.min(b2,i2+rw);
+        for(j2=lo2,ks=0;j2<=hi2;j2++)ks+=dt[j2];
+        wg=(b2>a2)?0.5*(1-Math.cos(TWO*(i2-a2)/(b2-a2))):1;                 // 0 at the edges, 1 at the weld
+        sm2.push(dt[i2]+(ks/(hi2-lo2+1)-dt[i2])*wg); sumO+=dt[i2]; }
+      for(i2=0;i2<sm2.length;i2++)sumN+=sm2[i2];
+      for(i2=a2;i2<=b2;i2++)dt[i2]=sm2[i2-a2]*(sumN>0?sumO/sumN:1); }
+    prog=[0]; for(i=1;i<dt.length;i++)prog.push(prog[i-1]+dt[i]);
     traj.prog=prog;
     var moonPt=remap([R_TLI,0,0]), drawn=[], moon=[], prim=[];                // the lunar arc ends exactly here, so the Moon sits on its apogee
     for(i=0;i<sTrue.length;i++){drawn.push(remap(sTrue[i]));moon.push(moonPt);prim.push([0,0,0]);}
