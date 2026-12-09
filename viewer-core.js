@@ -315,8 +315,8 @@ export function createViewer(canvas, config) {
     // 1.5 laps on the ellipses (not a half arc) traces the whole shape and still finishes at the
     // apogee, so the vehicle comes to rest at the far right.
     tour:[{k:'leo',inc:0,laps:2,  ph:'LEO',label:'LEO',                       w:0.8},
-          {k:'gto',inc:0,laps:1.5,ph:'GTO',label:'Transfer to GEO',           w:2.0},
-          {k:'geo',inc:0,laps:2,  ph:'GEO',label:'Geostationary orbit',       w:1.8, blend:0.02},   // ease in: GTO arrives at apogee at its slowest and GEO runs flat out, a 6.9x step
+          {k:'gto',inc:0,laps:1.5,ph:'GTO',label:'Transfer to GEO',           w:2.13},
+          {k:'geo',inc:0,laps:2,  ph:'GEO',label:'Geostationary orbit',       w:1.50, blend:0.02},   // ease in: GTO arrives at apogee at its slowest and GEO runs flat out, a 6.9x step
           // Back down the transfer ellipse before leaving for the Moon. Two reasons, and the
           // cosmetic one is the stronger: a trans-lunar burn out of GEO starts from 5 R_E drawn,
           // which is a HIGH perigee, and a high perigee is what makes an ellipse look round —
@@ -328,7 +328,7 @@ export function createViewer(canvas, config) {
           // line — which is why it reads as coming back down rather than as another orbit. The
           // whole journey therefore runs LEO · GTO · GEO · GTO · LEO · TLI, and the cards light
           // out and back before the vehicle leaves.
-          {k:'gto',inc:0,m0:1,half:1,ph:'GTO',label:'Transfer back to LEO',   w:0.9},
+          {k:'gto',inc:0,m0:1,half:1,ph:'GTO',label:'Transfer back to LEO',   w:1.06, blend:0.015},  // ease out: the mirror of the climb — GEO runs flat out and drops onto the ellipse at its slowest point
           {k:'leo',inc:0,laps:1,  ph:'LEO',label:'LEO',                       w:0.5},
           // ONE full lap, not 1.5: ν sweeps 0→2π and ends back at the perigee, (-6821,0) — the
           // exact point the first LEO arc starts from. That closes the tour into a ring, so it
@@ -416,7 +416,12 @@ export function createViewer(canvas, config) {
     for(i=1;i<prog.length;i++)dt.push(prog[i]-prog[i-1]);
     for(i=1;i<arcs.length;i++){
       if(!arcs[i].A.blend) continue;
+      // Clamp to the neighbours BEFORE taking the window, and symmetrically: reaching past the
+      // next weld would quietly smooth a join nobody asked for, and an asymmetric window would put
+      // the raised cosine's peak somewhere other than the weld, which is the one sample that needs
+      // it. The descent arc is only 183 samples against GEO's 1045, so this is not hypothetical.
       rw=Math.max(2,Math.round(arcs[i].A.blend*N));
+      rw=Math.min(rw, starts[i]-starts[i-1], (i+1<arcs.length?starts[i+1]:dt.length-1)-starts[i]);
       a2=Math.max(1,starts[i]-rw); b2=Math.min(dt.length-1,starts[i]+rw);
       sm2=[]; sumO=0; sumN=0;
       for(i2=a2;i2<=b2;i2++){
