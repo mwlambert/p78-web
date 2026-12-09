@@ -65,7 +65,8 @@ export function createViewer(canvas, config) {
   // telemetry keeps the TRUE elements, so a host readout still reports real numbers.
   // Anchors, ×R_E drawn:  surface 1.00 · LEO 3.20 · GEO 8.00 · lunar 20.0 — tune column two only.
   // Earth is always drawn at 1.00, so these also set how SMALL the planet reads: it ends up
-  // 1/rMax of the frame's half-width, with rMax = (lunar + LEO)/2.
+  // 1/rMax of the frame's half-width, with rMax = (lunar + GEO)/2 — see the framing note below.
+  // Column one of the LEO row is rewritten per compute to whatever parking altitude is flown.
   var RMAP=[[R_E,R_E*1.00],[R_E+400,R_E*3.20],[R_GEO,R_E*8.00],[R_TLI,R_E*20.0]];
   function rmap(r){
     if(r<=RMAP[0][0]) return r*RMAP[0][1]/RMAP[0][0];                       // inside the surface: plain linear
@@ -89,6 +90,7 @@ export function createViewer(canvas, config) {
   var labels = !!config.labels;                                         // draw a small label next to each body (default false)
   var labelSet = config.labelSet || null;                               // optional pick: ['earth','moon','depot','drone']; null = all
   var orbitLabels = !!config.orbitLabels;                               // draw phase tags on the arcs (LEO / TLI / LLO / TEI / Moon's orbit), coloured per phase
+  var envLive = config.env!=null ? config.env : 1;                       // live opacity envelope on the trail and the moving marks, NOT the bodies — a host fades this to cross between runs while Earth stays put
   var growTrail = !!config.growTrail;                                    // live trail BUILDS from empty each loop instead of wrapping in pre-drawn (strip: each destination draws itself)
   var transparent = !!config.transparent;                                // live loop paints no sky — the host page's background shows through (site strip)
   var interactive = config.interactive !== false;                       // default true; site backdrop passes false
@@ -266,21 +268,32 @@ export function createViewer(canvas, config) {
   // readout still reports honest altitude / speed / period while the picture stays legible.
   //
   // Argument of perigee is pinned to π for every arc, so every apogee points +x: the strip reads
-  // left (Earth) to right (destination). Each arc therefore starts and ends ON the x-axis, where
-  // inclination has no effect — so the GTO→GEO plane change at apogee joins without a seam.
+  // left (Earth) to right (destination). Each arc therefore starts and ends ON the x-axis, at a
+  // perigee or an apogee, so consecutive arcs hand over at a shared point with no seam.
+  //
+  // INCLINATION IS 0 ON EVERY ARC, and that is not laziness — read this before changing one.
+  // The projector shows an orbit from above its plane when inc + S.tilt < 90° and from BELOW
+  // when inc + S.tilt > 90°, which flips its apparent direction of travel on screen. GEO has
+  // to be equatorial (0° is what makes it geostationary), so the moment any other arc is
+  // inclined past 90° − tilt, the GTO→GEO handoff appears to reverse even though both orbits
+  // are prograde. A shallow strip wants a high tilt, which leaves almost no room. Coplanar
+  // sidesteps the whole thing: every orbit circulates the same way at any tilt, and the set
+  // reads as one clean nest of ellipses sharing an apse line. Inclining these needs
+  // inc + S.tilt < 90° for ALL of them, host tilt included.
   var DEST_ARCS={
-    leo:[{k:'leo',inc:32,laps:3,  ph:'LEO',label:'Low Earth orbit',           w:1.0}],
-    gto:[{k:'leo',inc:27,laps:2,  ph:'LEO',label:'LEO parking',               w:0.9},
-         {k:'gto',inc:27,laps:2,  ph:'GTO',label:'Geostationary transfer orbit',w:2.2}],
-    geo:[{k:'leo',inc:27,laps:2,  ph:'LEO',label:'LEO parking',               w:0.8},
-         {k:'gto',inc:27,half:1,  ph:'GTO',label:'Transfer to GEO',           w:1.5},
-         {k:'geo',inc:0, laps:1.5,ph:'GEO',label:'Geostationary orbit',       w:1.6}],
-    tli:[{k:'leo',inc:28,laps:2,  ph:'LEO',label:'LEO parking',               w:0.8},
-         {k:'tli',inc:28,half:1,  ph:'TLI',label:'Trans-lunar injection',     w:2.6}]
+    leo:[{k:'leo',inc:0,laps:3,  ph:'LEO',label:'Low Earth orbit',           w:1.0}],
+    gto:[{k:'leo',inc:0,laps:2,  ph:'LEO',label:'LEO parking',               w:0.9},
+         {k:'gto',inc:0,laps:2,  ph:'GTO',label:'Geostationary transfer orbit',w:2.2}],
+    geo:[{k:'leo',inc:0,laps:2,  ph:'LEO',label:'LEO parking',               w:0.8},
+         {k:'gto',inc:0,laps:1.5,ph:'GTO',label:'Transfer to GEO',           w:2.4},
+         {k:'geo',inc:0,laps:1.5,ph:'GEO',label:'Geostationary orbit',       w:1.6}],
+    tli:[{k:'leo',inc:0,laps:2,  ph:'LEO',label:'LEO parking',               w:0.8},
+         {k:'tli',inc:0,half:1,  ph:'TLI',label:'Trans-lunar injection',     w:2.6}]
   };
   function computeDestination(){
     var dest=DEST_ARCS[P.dest]?P.dest:'leo', spec=DEST_ARCS[dest], W_ARG=Math.PI;
     var r_leo=R_E+(P.alt||400);
+    RMAP[1][0]=r_leo;   // the parking anchor tracks the altitude actually flown, so the drawn LEO ring holds its RMAP radius whatever P.alt is
     function elt(rp,ra){return {a:(rp+ra)/2,e:(ra-rp)/(ra+rp)};}
     var SHAPE={leo:{a:r_leo,e:0}, gto:elt(r_leo,R_GEO), geo:{a:R_GEO,e:0}, tli:elt(r_leo,R_TLI)};
     var N=2600, sumW=0, i, j;
@@ -306,10 +319,15 @@ export function createViewer(canvas, config) {
     traj.orbitTags=buildOrbitTags(tel,moon);
     traj.escW=null; traj.cum=null; traj.rate=0; traj.spd=1; traj.loopOrbits=0; traj.missionOrbits=0;
     var last=SHAPE[spec[spec.length-1].k]; satA=last.a; satPeriod=periodDays(last.a,muE);
-    // FIXED framing, identical for all four: the camera must not jump as the strip cycles, so
-    // Earth holds its spot and only the orbit changes. Bounds come from the widest case (lunar).
-    traj.C=[(rmap(R_TLI)-rmap(r_leo))/2,0,0];
-    traj.rMax=(rmap(R_TLI)+rmap(r_leo))/2;
+    // FIXED framing, identical for every destination: the camera must not jump as the strip
+    // cycles, so Earth holds its spot and only the orbit changes. The bounds are the union over
+    // ALL runs, not the widest single one. The lunar apogee sets the right edge. The LEFT edge
+    // is set by GEO, not by any perigee: the transfer ellipses have their perigee at the LEO
+    // radius and hang off to +x, but the GEO circle is centred on EARTH, so it reaches a full
+    // radius to the left. Framing on the lunar run alone clips a third of GEO off the canvas.
+    var xR=rmap(R_TLI), xL=-rmap(R_GEO);
+    traj.C=[(xR+xL)/2,0,0];
+    traj.rMax=(xR-xL)/2;
     traj.fixedFrame=true;
   }
 
@@ -642,8 +660,9 @@ export function createViewer(canvas, config) {
     var spts=[];for(i=0;i<=total;i++)spts.push(pr(satPlot(i)));
     var trailCols=(P.phaseColors&&(P.mode==='mission'||P.mode==='dest')&&traj.tel)?traj.tel.map(function(t){return (t&&PHASE_RGB[t.ph])||hexRGB(S.sat);}):null;   // per-phase brand colours when P.phaseColors on (mission only)
     if(P.showTrail)trailPaint(c,spts,head,total,hexRGB(S.sat),kl,o.full,occ,o.env,o.grow,trailCols,o.wrapped);   // kl → constant trail thickness
-    if(!traj.hideMoon){ bodyOrDot(c,mP[0],mP[1],'moon',mR,S.moon,8*k*S.glow,k,'#eef2f8',sCam);
-      if(labeled('moon'))drawLabel(c,mP[0],mP[1],'Moon',mR+10,lf); }
+    if(!traj.hideMoon){ c.save(); c.globalAlpha=(o.env==null?1:o.env);   // fades with the trail: the Moon belongs to the lunar run, Earth belongs to the frame
+      bodyOrDot(c,mP[0],mP[1],'moon',mR,S.moon,8*k*S.glow,k,'#eef2f8',sCam);
+      if(labeled('moon'))drawLabel(c,mP[0],mP[1],'Moon',mR+10,lf); c.restore(); }
     if(P.showSats){var j,A,bp,rad,inc,ang,uu,asp;for(j=0;j<AMBS.length;j++){A=AMBS[j];
       if(A.body===0){bp=[0,0,0];rad=STAGE_R;inc=P.inc*DEG;}
       else{bp=traj.moon[head];rad=P.mag*(R_M+(P.mode==='mission'?P.lloAlt:P.alt));inc=(P.mode==='mission'?P.lloInc:P.inc)*DEG;}
@@ -723,7 +742,7 @@ export function createViewer(canvas, config) {
   function frame(now){ if(t0===null)t0=now; NOW=now; camPhi=camYaw+S.drift*Math.sin(now*CAM_W);   // growTrail: head starts at 0 each loop, so the path draws itself
     var total=lastHead(), ph=((now-t0)/drawMs())%1; if(ph<0)ph+=1;
     var head=Math.max(1,Math.min(total,Math.round(ph*total)));
-    drawFrame(head,camPhi,false,null,growTrail);
+    drawFrame(head,camPhi,false,envLive,growTrail);
     if(now-lastTel>=TEL_MS){ lastTel=now; fireTelemetry(head); }   // throttled telemetry (~8 Hz)
     if(playing) rafId=raf(frame); }
   function play(){ if(playing && rafId!=null) return; playing=true; t0=null; rafId=raf(frame); }
@@ -826,6 +845,7 @@ export function createViewer(canvas, config) {
       if(next.orbitLabels!=null) orbitLabels=!!next.orbitLabels;
       if(next.transparent!=null) transparent=!!next.transparent;
       if(next.growTrail!=null) growTrail=!!next.growTrail;
+      if(next.env!=null) envLive=next.env;
       if(next.recompute) compute();
       if(!playing) staticFull(); },
     play: play,
