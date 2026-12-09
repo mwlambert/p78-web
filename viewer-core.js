@@ -90,6 +90,8 @@ export function createViewer(canvas, config) {
   var labels = !!config.labels;                                         // draw a small label next to each body (default false)
   var labelSet = config.labelSet || null;                               // optional pick: ['earth','moon','depot','drone']; null = all
   var orbitLabels = !!config.orbitLabels;                               // draw phase tags on the arcs (LEO / TLI / LLO / TEI / Moon's orbit), coloured per phase
+  var playOnce = !!config.once;                                          // run the loop ONCE and hold the finished frame, instead of looping forever (site strip: draws itself on scroll-in, then rests as a diagram). play() replays it.
+  var onDone = typeof config.onDone==='function' ? config.onDone : null;  // fired once when a playOnce run reaches its end
   var envLive = config.env!=null ? config.env : 1;                       // live opacity envelope on the trail and the moving marks, NOT the bodies — a host fades this to cross between runs while Earth stays put
   var growTrail = !!config.growTrail;                                    // live trail BUILDS from empty each loop instead of wrapping in pre-drawn (strip: each destination draws itself)
   var transparent = !!config.transparent;                                // live loop paints no sky — the host page's background shows through (site strip)
@@ -288,14 +290,31 @@ export function createViewer(canvas, config) {
          {k:'gto',inc:0,laps:1.5,ph:'GTO',label:'Transfer to GEO',           w:2.4},
          {k:'geo',inc:0,laps:1.5,ph:'GEO',label:'Geostationary orbit',       w:1.6}],
     tli:[{k:'leo',inc:0,laps:2,  ph:'LEO',label:'LEO parking',               w:0.8},
-         {k:'tli',inc:0,half:1,  ph:'TLI',label:'Trans-lunar injection',     w:2.6}]
+         {k:'tli',inc:0,half:1,  ph:'TLI',label:'Trans-lunar injection',     w:2.6}],
+    // The site strip. ONE unbroken outward journey through all four destinations, in the order
+    // the cards list them. Every arc begins where the last ended — see the x-axis note above —
+    // so there is no transition between destinations to smooth over; there is no transition.
+    //   LEO  ends   at (-r_leo, 0)  ·  GTO  starts at its perigee, (-r_leo, 0)
+    //   GTO  ends   at (+R_GEO, 0)  ·  GEO  starts at (+R_GEO, 0)
+    //   GEO  ends   at (-R_GEO, 0)  ·  lun  starts at its perigee, (-R_GEO, 0)
+    // The lunar leg therefore departs GEO rather than the parking orbit, which is NOT how a real
+    // trans-lunar injection flies. That is a deliberate trade: this is a brand graphic, and an
+    // unbroken path that reads outward beats a physically sited burn that has to cut away first.
+    // 1.5 laps on the ellipses (not a half arc) traces the whole shape and still finishes at the
+    // apogee, so the vehicle comes to rest at the far right.
+    tour:[{k:'leo',inc:0,laps:2,  ph:'LEO',label:'LEO',                       w:0.8},
+          {k:'gto',inc:0,laps:1.5,ph:'GTO',label:'Transfer to GEO',           w:2.0},
+          {k:'geo',inc:0,laps:1.5,ph:'GEO',label:'Geostationary orbit',       w:1.6},
+          {k:'lun',inc:0,laps:1.5,ph:'TLI',label:'Trans-lunar injection',     w:2.6}]
   };
   function computeDestination(){
     var dest=DEST_ARCS[P.dest]?P.dest:'leo', spec=DEST_ARCS[dest], W_ARG=Math.PI;
     var r_leo=R_E+(P.alt||400);
     RMAP[1][0]=r_leo;   // the parking anchor tracks the altitude actually flown, so the drawn LEO ring holds its RMAP radius whatever P.alt is
     function elt(rp,ra){return {a:(rp+ra)/2,e:(ra-rp)/(ra+rp)};}
-    var SHAPE={leo:{a:r_leo,e:0}, gto:elt(r_leo,R_GEO), geo:{a:R_GEO,e:0}, tli:elt(r_leo,R_TLI)};
+    var SHAPE={leo:{a:r_leo,e:0}, gto:elt(r_leo,R_GEO), geo:{a:R_GEO,e:0},
+               tli:elt(r_leo,R_TLI),            // lunar ellipse out of the parking orbit (standalone 'tli' run)
+               lun:elt(R_GEO,R_TLI)};           // …and out of GEO, so it can chain off the end of the climb
     var N=2600, sumW=0, i, j;
     for(i=0;i<spec.length;i++)sumW+=spec[i].w;
     var sTrue=[], tel=[], burns=[], tRun=0;
@@ -315,7 +334,7 @@ export function createViewer(canvas, config) {
     var moonPt=remap([R_TLI,0,0]), drawn=[], moon=[], prim=[];                // the lunar arc ends exactly here, so the Moon sits on its apogee
     for(i=0;i<sTrue.length;i++){drawn.push(remap(sTrue[i]));moon.push(moonPt);prim.push([0,0,0]);}
     traj.sat=drawn; traj.satTrue=sTrue; traj.tel=tel; traj.moon=moon; traj.prim=prim; traj.burns=burns;
-    traj.hideMoon=(dest!=='tli');                                             // the Moon is a destination marker, not scenery — only on the lunar run
+    traj.hideMoon=true;                                                       // no Moon in this mode: the strip draws ORBITS, and a body parked at the apogee just reads as scenery
     traj.orbitTags=buildOrbitTags(tel,moon);
     traj.escW=null; traj.cum=null; traj.rate=0; traj.spd=1; traj.loopOrbits=0; traj.missionOrbits=0;
     var last=SHAPE[spec[spec.length-1].k]; satA=last.a; satPeriod=periodDays(last.a,muE);
@@ -738,14 +757,18 @@ export function createViewer(canvas, config) {
     try{ paint(targetCtx, w, h, head, phi, {transparent:!!opts.transparent, full:!!opts.full, env:opts.env, grow:!!opts.grow, launch:!!opts.launch, wrapped:wrapped, fleetTrail:opts.fleetTrail, fleetAlpha:opts.fleetAlpha}); }
     finally{ zoom=z0; panX=px0; panY=py0; } }
 
-  var playing = !reduce, t0=null, rafId=null;
+  var playing = !reduce, t0=null, rafId=null, doneFired=false;
   function frame(now){ if(t0===null)t0=now; NOW=now; camPhi=camYaw+S.drift*Math.sin(now*CAM_W);   // growTrail: head starts at 0 each loop, so the path draws itself
-    var total=lastHead(), ph=((now-t0)/drawMs())%1; if(ph<0)ph+=1;
+    var total=lastHead(), raw=(now-t0)/drawMs(), ended=playOnce&&raw>=1,
+        ph=playOnce?(raw<0?0:raw>1?1:raw):((((now-t0)/drawMs())%1)+1)%1;
     var head=Math.max(1,Math.min(total,Math.round(ph*total)));
     drawFrame(head,camPhi,false,envLive,growTrail);
-    if(now-lastTel>=TEL_MS){ lastTel=now; fireTelemetry(head); }   // throttled telemetry (~8 Hz)
+    if(ended||now-lastTel>=TEL_MS){ lastTel=now; fireTelemetry(head); }   // throttled telemetry (~8 Hz); the final frame always emits
+    // Stop WITHOUT pause(): pause() repaints via staticFull(), which draws the trail in 'full'
+    // style and would visibly restyle the picture at the moment it comes to rest.
+    if(ended){ playing=false; rafId=null; if(onDone&&!doneFired){ doneFired=true; onDone(); } return; }
     if(playing) rafId=raf(frame); }
-  function play(){ if(playing && rafId!=null) return; playing=true; t0=null; rafId=raf(frame); }
+  function play(){ if(playing && rafId!=null) return; playing=true; doneFired=false; t0=null; rafId=raf(frame); }   // replays a playOnce run from its first sample
   function pause(){ playing=false; caf(rafId); rafId=null; staticFull(); }
 
   function resize(w,h,ratio){
