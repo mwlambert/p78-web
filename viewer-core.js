@@ -63,11 +63,17 @@ export function createViewer(canvas, config) {
   // arc in one frame. rmap() remaps radius (true km → drawn km), log-interpolated between the
   // RMAP anchors, direction untouched: each destination lands where it LOOKS best. The stored
   // telemetry keeps the TRUE elements, so a host readout still reports real numbers.
-  // Anchors, ×R_E drawn:  surface 1.00 · LEO 3.20 · GEO 8.00 · lunar 20.0 — tune column two only.
+  // Anchors, ×R_E drawn:  surface 1.00 · LEO 2.20 · GEO 5.00 · lunar 30.0 — tune column two only.
   // Earth is always drawn at 1.00, so these also set how SMALL the planet reads: it ends up
   // 1/rMax of the frame's half-width, with rMax = (lunar + GEO)/2 — see the framing note below.
+  // So this column is also the lever for how BIG Earth and the inner orbits read: pulling the
+  // lunar anchor out and the inner ones in raises rMax, which shrinks Earth, LEO and GEO inside
+  // the same pixel width (the drawing's width is set by the canvas, not by rMax) and leaves the
+  // lunar ellipse towering over them. Keep the spacing UNEVEN in ratio: when each anchor is the
+  // same multiple of the last, every transfer ellipse comes out the same shape and none of them
+  // reads as dramatic. 3.20/8.00/20.0 were each ×2.5, which is exactly why they all looked alike.
   // Column one of the LEO row is rewritten per compute to whatever parking altitude is flown.
-  var RMAP=[[R_E,R_E*1.00],[R_E+400,R_E*3.20],[R_GEO,R_E*8.00],[R_TLI,R_E*20.0]];
+  var RMAP=[[R_E,R_E*1.00],[R_E+400,R_E*2.20],[R_GEO,R_E*5.00],[R_TLI,R_E*30.0]];
   function rmap(r){
     if(r<=RMAP[0][0]) return r*RMAP[0][1]/RMAP[0][0];                       // inside the surface: plain linear
     var i,a,b,f; for(i=1;i<RMAP.length;i++){ if(r<=RMAP[i][0]||i===RMAP.length-1){
@@ -90,6 +96,7 @@ export function createViewer(canvas, config) {
   var labels = !!config.labels;                                         // draw a small label next to each body (default false)
   var labelSet = config.labelSet || null;                               // optional pick: ['earth','moon','depot','drone']; null = all
   var orbitLabels = !!config.orbitLabels;                               // draw phase tags on the arcs (LEO / TLI / LLO / TEI / Moon's orbit), coloured per phase
+  var cycleTrail = !!config.cycle;                                       // let head run PAST one loop so drawFrame marks the trail 'wrapped': the path builds on the first pass, then stays whole while the vehicle keeps going round. Without it the loop restarts from empty every pass, which blinks.
   var playOnce = !!config.once;                                          // run the loop ONCE and hold the finished frame, instead of looping forever (site strip: draws itself on scroll-in, then rests as a diagram). play() replays it.
   var onDone = typeof config.onDone==='function' ? config.onDone : null;  // fired once when a playOnce run reaches its end
   var envLive = config.env!=null ? config.env : 1;                       // live opacity envelope on the trail and the moving marks, NOT the bodies — a host fades this to cross between runs while Earth stays put
@@ -304,8 +311,25 @@ export function createViewer(canvas, config) {
     // apogee, so the vehicle comes to rest at the far right.
     tour:[{k:'leo',inc:0,laps:2,  ph:'LEO',label:'LEO',                       w:0.8},
           {k:'gto',inc:0,laps:1.5,ph:'GTO',label:'Transfer to GEO',           w:2.0},
-          {k:'geo',inc:0,laps:1.5,ph:'GEO',label:'Geostationary orbit',       w:1.6},
-          {k:'lun',inc:0,laps:1.5,ph:'TLI',label:'Trans-lunar injection',     w:2.6}]
+          {k:'geo',inc:0,laps:2,  ph:'GEO',label:'Geostationary orbit',       w:1.8},
+          // Back down the transfer ellipse before leaving for the Moon. Two reasons, and the
+          // cosmetic one is the stronger: a trans-lunar burn out of GEO starts from 5 R_E drawn,
+          // which is a HIGH perigee, and a high perigee is what makes an ellipse look round —
+          // departing GEO drew the lunar orbit at a width:height of 0.78, barely different from
+          // GTO's 0.82. Dropping back to LEO first takes it to roughly 0.3: a long thin sliver
+          // that finally reads as going somewhere far. It is also where a real TLI burns from.
+          // Costs no new line on screen — it retraces the GTO ellipse already drawn.
+          // Retraced apogee→perigee, so it is the SAME ellipse as the climb and adds no new
+          // line — which is why it reads as coming back down rather than as another orbit. The
+          // whole journey therefore runs LEO · GTO · GEO · GTO · LEO · TLI, and the cards light
+          // out and back before the vehicle leaves.
+          {k:'gto',inc:0,m0:1,half:1,ph:'GTO',label:'Transfer back to LEO',   w:0.9},
+          {k:'leo',inc:0,laps:1,  ph:'LEO',label:'LEO',                       w:0.5},
+          // ONE full lap, not 1.5: ν sweeps 0→2π and ends back at the perigee, (-6821,0) — the
+          // exact point the first LEO arc starts from. That closes the tour into a ring, so it
+          // can cycle forever with the loop point no more visible than any other weld. Take this
+          // to 1.5 and it finishes at apogee instead: a better place to STOP, but no longer a loop.
+          {k:'tli',inc:0,laps:1,  ph:'TLI',label:'Trans-lunar injection',     w:2.6}]
   };
   function computeDestination(){
     var dest=DEST_ARCS[P.dest]?P.dest:'leo', spec=DEST_ARCS[dest], W_ARG=Math.PI;
@@ -320,13 +344,21 @@ export function createViewer(canvas, config) {
     var sTrue=[], tel=[], burns=[], tRun=0;
     for(i=0;i<spec.length;i++){
       var A=spec[i], sh=SHAPE[A.k], inc=A.inc*DEG,
-          M0=(A.k==='geo')?Math.PI:0,                                        // a circle at w=π is at +x when ν=π → picks up exactly where the GTO apogee left off
+          M0=(A.m0!=null?A.m0*Math.PI:((A.k==='geo')?Math.PI:0)),             // m0 in HALF-TURNS: m0:1 starts an arc at apogee, so it descends instead of climbing. A circle at w=π is at +x when ν=π → picks up exactly where the GTO apogee left off
           M1=M0+(A.half?Math.PI:TWO*A.laps),
           st=Math.max(60,Math.round(N*A.w/sumW)),
           dur=periodDays(sh.a,muE)*(A.half?0.5:A.laps),                      // REAL duration → telemetry t; screen pacing comes from w
           dt=dur/st, nu;
       if(i>0)burns.push({i:sTrue.length,label:A.ph});
-      for(j=0;j<st;j++){
+      // Intermediate arcs stop one sample SHORT of their end: the next arc starts on exactly that
+      // point, so skipping it is what makes the weld seamless rather than doubled. The LAST arc has
+      // no successor, so it must include its endpoint — otherwise the path stops short of where it
+      // was aimed. On the looping tour that endpoint IS the first sample of the whole run, so
+      // including it closes the ring exactly; it also draws the sliver of ellipse either side of
+      // perigee that was simply missing before. Mind that on a very eccentric arc the last step is
+      // a long chord: ν races through perigee while M crawls, so uniform-in-M sampling leaves it
+      // coarse right there. It lands close to Earth, which largely hides it.
+      for(j=0;j<st+(i===spec.length-1?1:0);j++){
         nu=trueAnom(M0+(M1-M0)*j/st, sh.e);
         sTrue.push(keplerPos(sh.a,sh.e,inc,0,W_ARG,nu));
         tel.push({ph:A.ph,label:A.label,body:'earth',r:sh.a*(1-sh.e*sh.e)/(1+sh.e*Math.cos(nu)),a:sh.a,e:sh.e,nu:nu,t:tRun});
@@ -744,7 +776,11 @@ export function createViewer(canvas, config) {
 
   // ================= SIZING / LOOP =================
   function drawMs(){return Math.max(2000,P.animDur*1000);}
-  function drawFrame(head,phi,full,env,grow){ telHead=head; paint(ctx,W,H,head,phi,{transparent:transparent,full:full,env:env,grow:grow}); }
+  // head may run past one loop (cycle mode): wrap it and tell paint the trail is whole, the same
+  // way renderFrameFn does for long video exports. Everything downstream indexes the sample arrays
+  // by head, so an unwrapped head reads off the end of traj.moon and throws.
+  function drawFrame(head,phi,full,env,grow){ var total=lastHead(), wrapped=head>total; if(wrapped) head=head%total;
+    telHead=head; paint(ctx,W,H,head,phi,{transparent:transparent,full:full,env:env,grow:grow,wrapped:wrapped}); }
   function staticFull(){ drawFrame(lastHead(), camYaw, true); }
   // Paint one frame into an arbitrary 2D context at an arbitrary head/phi (drives studio PNG + video export).
   // opts.zoom / panX / panY override the camera for this frame only (animated push-back); opts.launch gates the escorts.
@@ -758,15 +794,19 @@ export function createViewer(canvas, config) {
     finally{ zoom=z0; panX=px0; panY=py0; } }
 
   var playing = !reduce, t0=null, rafId=null, doneFired=false;
-  function frame(now){ if(t0===null)t0=now; NOW=now; camPhi=camYaw+S.drift*Math.sin(now*CAM_W);   // growTrail: head starts at 0 each loop, so the path draws itself
-    var total=lastHead(), raw=(now-t0)/drawMs(), ended=playOnce&&raw>=1,
-        ph=playOnce?(raw<0?0:raw>1?1:raw):((((now-t0)/drawMs())%1)+1)%1;
-    var head=Math.max(1,Math.min(total,Math.round(ph*total)));
+  function frame(now){ if(t0===null)t0=now; NOW=now; camPhi=camYaw+S.drift*Math.sin(now*CAM_W);   // growTrail: the head starts at 0, so the path draws itself; in cycle mode it then runs past one loop and the trail stays whole
+    var total=lastHead(), raw=(now-t0)/drawMs(); if(raw<0)raw=0;
+    var ended=playOnce&&raw>=1, head;
+    if(playOnce)        head=Math.max(1,Math.min(total,Math.round(Math.min(1,raw)*total)));
+    else if(cycleTrail) head=Math.max(1,Math.round(raw*total));                      // deliberately unclamped — drawFrame wraps it and flags the trail whole
+    else                head=Math.max(1,Math.min(total,Math.round(((raw%1)+1)%1*total)));
     drawFrame(head,camPhi,false,envLive,growTrail);
-    if(ended||now-lastTel>=TEL_MS){ lastTel=now; fireTelemetry(head); }   // throttled telemetry (~8 Hz); the final frame always emits
+    var h=head>total?head%total:head;                                                // telemetry indexes the sample arrays, so it needs the wrapped head
+    if(ended||now-lastTel>=TEL_MS){ lastTel=now; fireTelemetry(h); }   // throttled telemetry (~8 Hz); the final frame always emits
+    if(raw>=1&&onDone&&!doneFired){ doneFired=true; onDone(); }        // first pass complete — fires whether it then stops or keeps cycling
     // Stop WITHOUT pause(): pause() repaints via staticFull(), which draws the trail in 'full'
     // style and would visibly restyle the picture at the moment it comes to rest.
-    if(ended){ playing=false; rafId=null; if(onDone&&!doneFired){ doneFired=true; onDone(); } return; }
+    if(ended){ playing=false; rafId=null; return; }
     if(playing) rafId=raf(frame); }
   function play(){ if(playing && rafId!=null) return; playing=true; doneFired=false; t0=null; rafId=raf(frame); }   // replays a playOnce run from its first sample
   function pause(){ playing=false; caf(rafId); rafId=null; staticFull(); }
@@ -868,6 +908,8 @@ export function createViewer(canvas, config) {
       if(next.orbitLabels!=null) orbitLabels=!!next.orbitLabels;
       if(next.transparent!=null) transparent=!!next.transparent;
       if(next.growTrail!=null) growTrail=!!next.growTrail;
+    if(next.cycle!=null) cycleTrail=!!next.cycle;
+    if(next.once!=null) playOnce=!!next.once;
       if(next.env!=null) envLive=next.env;
       if(next.recompute) compute();
       if(!playing) staticFull(); },
