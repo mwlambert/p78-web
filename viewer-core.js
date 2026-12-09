@@ -57,9 +57,27 @@ export function createViewer(canvas, config) {
   var lagR=aMoon*Math.cbrt((muM/(muE+muM))/3);        // Earth–Moon L1/L2 distance from the Moon (~61,000 km)
   var STAGE_R=15000;                                   // schematic staging-orbit radius (support sat)
   var CAM_W=TWO/24000;
+  var R_GEO=42164, R_TLI=405500;                       // geostationary radius · lunar-distance apogee (destinations mode)
+  // ── COSMETIC RADIAL MAP (destinations mode only) ──────────────────────────────────────────
+  // True radii span 1.06 → 63.6 Earth radii, so nothing drawn to scale shows LEO and the lunar
+  // arc in one frame. rmap() remaps radius (true km → drawn km), log-interpolated between the
+  // RMAP anchors, direction untouched: each destination lands where it LOOKS best. The stored
+  // telemetry keeps the TRUE elements, so a host readout still reports real numbers.
+  // Anchors, ×R_E drawn:  surface 1.00 · LEO 3.20 · GEO 8.00 · lunar 20.0 — tune column two only.
+  // Earth is always drawn at 1.00, so these also set how SMALL the planet reads: it ends up
+  // 1/rMax of the frame's half-width, with rMax = (lunar + LEO)/2.
+  var RMAP=[[R_E,R_E*1.00],[R_E+400,R_E*3.20],[R_GEO,R_E*8.00],[R_TLI,R_E*20.0]];
+  function rmap(r){
+    if(r<=RMAP[0][0]) return r*RMAP[0][1]/RMAP[0][0];                       // inside the surface: plain linear
+    var i,a,b,f; for(i=1;i<RMAP.length;i++){ if(r<=RMAP[i][0]||i===RMAP.length-1){
+      a=RMAP[i-1];b=RMAP[i];f=(Math.log(r)-Math.log(a[0]))/(Math.log(b[0])-Math.log(a[0]));
+      return Math.exp(Math.log(a[1])+f*(Math.log(b[1])-Math.log(a[1]))); } }
+    return r; }
+  function remap(pt){ var r=Math.sqrt(pt[0]*pt[0]+pt[1]*pt[1]+pt[2]*pt[2]); if(r<1e-6) return [0,0,0];
+    var sc=rmap(r)/r; return [pt[0]*sc,pt[1]*sc,pt[2]*sc]; }
 
   // ---------- state (config-seeded) ----------
-  var P = assign({mode:'orbit',primary:'moon',alt:100,e:0,inc:90,mag:22,span:8,raise:3,coast:1,periodMul:12,animDur:60,roundTrip:true,lloAlt:100,lloInc:90,showMoon:false,showSats:true,showLag:false,showTrail:true,showHop:true,showFleet:false,fleetDist:false,fleetTrail:false,fleetCount:12,trailLen:1,showBurns:false,phaseColors:false,sun:false}, config.P);
+  var P = assign({mode:'orbit',dest:'leo',primary:'moon',alt:100,e:0,inc:90,mag:22,span:8,raise:3,coast:1,periodMul:12,animDur:60,roundTrip:true,lloAlt:100,lloInc:90,showMoon:false,showSats:true,showLag:false,showTrail:true,showHop:true,showFleet:false,fleetDist:false,fleetTrail:false,fleetCount:12,trailLen:1,showBurns:false,phaseColors:false,sun:false}, config.P);
   var S = assign({sat:'#EAF1FF',moon:'#B9C2D0',earth:'#5C8CFF',ref:'#454b58',bg:'#000000',lw:1,glow:1,refop:0.55,tilt:49,drift:0}, config.S);
   var zoom = config.zoom!=null ? config.zoom : 1;
   var camYaw=0, panX=0, panY=0, camPhi=0, renderPhi=0;   // renderPhi = the phi paint() is currently drawing at → lets bodyOrDot rotate a globe with the camera
@@ -71,6 +89,8 @@ export function createViewer(canvas, config) {
   var labels = !!config.labels;                                         // draw a small label next to each body (default false)
   var labelSet = config.labelSet || null;                               // optional pick: ['earth','moon','depot','drone']; null = all
   var orbitLabels = !!config.orbitLabels;                               // draw phase tags on the arcs (LEO / TLI / LLO / TEI / Moon's orbit), coloured per phase
+  var growTrail = !!config.growTrail;                                    // live trail BUILDS from empty each loop instead of wrapping in pre-drawn (strip: each destination draws itself)
+  var transparent = !!config.transparent;                                // live loop paints no sky — the host page's background shows through (site strip)
   var interactive = config.interactive !== false;                       // default true; site backdrop passes false
   var wheelModifierOnly = !!config.wheelModifierOnly;                    // for interactive embeds inside a scrolling page
   var onCamera = typeof config.onCamera==='function' ? config.onCamera : null;
@@ -203,12 +223,12 @@ export function createViewer(canvas, config) {
   // Moon's apogee (the least-crowded point on the big ellipse). Anchors are sample indices → projected each frame.
   function buildOrbitTags(tel,moon){
     if(!tel||!tel.length) return [];
-    var runs=[],i,cur=null,NAME={LEO:'LEO',TLI:'TLI',LLO:'LLO',TEI:'TEI'},PH={LEO:'LEO',TLI:'TLI',LLO:'LLO',TEI:'TLI'};
+    var runs=[],i,cur=null,NAME={LEO:'LEO',GTO:'GTO',GEO:'GEO',TLI:'TLI',LLO:'LLO',TEI:'TEI'},PH={LEO:'LEO',GTO:'GTO',GEO:'GEO',TLI:'TLI',LLO:'LLO',TEI:'TLI'};
     for(i=0;i<tel.length;i++){var t=tel[i],ph=t&&t.ph,key=ph==='TLI'?(/Earth/.test(t.label||'')?'TEI':'TLI'):ph;
       if(!cur||cur.key!==key){cur={key:key,a:i,b:i};runs.push(cur);}else cur.b=i;}
     var best={};runs.forEach(function(r){var len=r.b-r.a;if(NAME[r.key]&&(!best[r.key]||len>best[r.key].len))best[r.key]={a:r.a,b:r.b,len:len};});
     var tags=[];Object.keys(best).forEach(function(key){var r=best[key];tags.push({i:(r.a+r.b)>>1,text:NAME[key],ph:PH[key],body:'sat'});});
-    if(moon&&moon.length){var mi=0,md=-1;for(i=0;i<moon.length;i+=8){var m=moon[i],d=m[0]*m[0]+m[1]*m[1]+m[2]*m[2];if(d>md){md=d;mi=i;}}
+    if(moon&&moon.length&&!traj.hideMoon){var mi=0,md=-1;for(i=0;i<moon.length;i+=8){var m=moon[i],d=m[0]*m[0]+m[1]*m[1]+m[2]*m[2];if(d>md){md=d;mi=i;}}
       tags.push({i:mi,text:"Moon's orbit",ph:'MOON',body:'moon'});}
     return tags;
   }
@@ -236,10 +256,67 @@ export function createViewer(canvas, config) {
     }
     return w;
   }
+  // ================= DESTINATIONS MODE =================
+  // The "Where we go" strip: ONE destination at a time (LEO · GTO · GEO · Lunar), each its own
+  // short mission out of the same LEO parking orbit. Switch with setConfig({P:{dest:'geo'},recompute:true}).
+  //
+  // NOT TO SCALE. Every drawn sample is pushed through remap() (see RMAP up top), so the four
+  // destinations are spaced for looks rather than truth. The TRUE conic sample is kept alongside
+  // in traj.satTrue, and traj.tel carries the real elements — telemetry() reads those, so a host
+  // readout still reports honest altitude / speed / period while the picture stays legible.
+  //
+  // Argument of perigee is pinned to π for every arc, so every apogee points +x: the strip reads
+  // left (Earth) to right (destination). Each arc therefore starts and ends ON the x-axis, where
+  // inclination has no effect — so the GTO→GEO plane change at apogee joins without a seam.
+  var DEST_ARCS={
+    leo:[{k:'leo',inc:32,laps:3,  ph:'LEO',label:'Low Earth orbit',           w:1.0}],
+    gto:[{k:'leo',inc:27,laps:2,  ph:'LEO',label:'LEO parking',               w:0.9},
+         {k:'gto',inc:27,laps:2,  ph:'GTO',label:'Geostationary transfer orbit',w:2.2}],
+    geo:[{k:'leo',inc:27,laps:2,  ph:'LEO',label:'LEO parking',               w:0.8},
+         {k:'gto',inc:27,half:1,  ph:'GTO',label:'Transfer to GEO',           w:1.5},
+         {k:'geo',inc:0, laps:1.5,ph:'GEO',label:'Geostationary orbit',       w:1.6}],
+    tli:[{k:'leo',inc:28,laps:2,  ph:'LEO',label:'LEO parking',               w:0.8},
+         {k:'tli',inc:28,half:1,  ph:'TLI',label:'Trans-lunar injection',     w:2.6}]
+  };
+  function computeDestination(){
+    var dest=DEST_ARCS[P.dest]?P.dest:'leo', spec=DEST_ARCS[dest], W_ARG=Math.PI;
+    var r_leo=R_E+(P.alt||400);
+    function elt(rp,ra){return {a:(rp+ra)/2,e:(ra-rp)/(ra+rp)};}
+    var SHAPE={leo:{a:r_leo,e:0}, gto:elt(r_leo,R_GEO), geo:{a:R_GEO,e:0}, tli:elt(r_leo,R_TLI)};
+    var N=2600, sumW=0, i, j;
+    for(i=0;i<spec.length;i++)sumW+=spec[i].w;
+    var sTrue=[], tel=[], burns=[], tRun=0;
+    for(i=0;i<spec.length;i++){
+      var A=spec[i], sh=SHAPE[A.k], inc=A.inc*DEG,
+          M0=(A.k==='geo')?Math.PI:0,                                        // a circle at w=π is at +x when ν=π → picks up exactly where the GTO apogee left off
+          M1=M0+(A.half?Math.PI:TWO*A.laps),
+          st=Math.max(60,Math.round(N*A.w/sumW)),
+          dur=periodDays(sh.a,muE)*(A.half?0.5:A.laps),                      // REAL duration → telemetry t; screen pacing comes from w
+          dt=dur/st, nu;
+      if(i>0)burns.push({i:sTrue.length,label:A.ph});
+      for(j=0;j<st;j++){
+        nu=trueAnom(M0+(M1-M0)*j/st, sh.e);
+        sTrue.push(keplerPos(sh.a,sh.e,inc,0,W_ARG,nu));
+        tel.push({ph:A.ph,label:A.label,body:'earth',r:sh.a*(1-sh.e*sh.e)/(1+sh.e*Math.cos(nu)),a:sh.a,e:sh.e,nu:nu,t:tRun});
+        tRun+=dt;}}
+    var moonPt=remap([R_TLI,0,0]), drawn=[], moon=[], prim=[];                // the lunar arc ends exactly here, so the Moon sits on its apogee
+    for(i=0;i<sTrue.length;i++){drawn.push(remap(sTrue[i]));moon.push(moonPt);prim.push([0,0,0]);}
+    traj.sat=drawn; traj.satTrue=sTrue; traj.tel=tel; traj.moon=moon; traj.prim=prim; traj.burns=burns;
+    traj.hideMoon=(dest!=='tli');                                             // the Moon is a destination marker, not scenery — only on the lunar run
+    traj.orbitTags=buildOrbitTags(tel,moon);
+    traj.escW=null; traj.cum=null; traj.rate=0; traj.spd=1; traj.loopOrbits=0; traj.missionOrbits=0;
+    var last=SHAPE[spec[spec.length-1].k]; satA=last.a; satPeriod=periodDays(last.a,muE);
+    // FIXED framing, identical for all four: the camera must not jump as the strip cycles, so
+    // Earth holds its spot and only the orbit changes. Bounds come from the widest case (lunar).
+    traj.C=[(rmap(R_TLI)-rmap(r_leo))/2,0,0];
+    traj.rMax=(rmap(R_TLI)+rmap(r_leo))/2;
+    traj.fixedFrame=true;
+  }
+
   function computeFraming(){
     var n=traj.sat.length,i,cx=0,cy=0,cz=0,acc=[];
     for(i=0;i<n;i++)acc.push(satPlot(i));
-    for(i=0;i<traj.moon.length;i++)acc.push(traj.moon[i]);
+    if(!traj.hideMoon)for(i=0;i<traj.moon.length;i++)acc.push(traj.moon[i]);
     acc.push([0,0,0]);
     n=acc.length;
     for(i=0;i<n;i++){cx+=acc[i][0];cy+=acc[i][1];cz+=acc[i][2];}
@@ -248,7 +325,9 @@ export function createViewer(canvas, config) {
     for(i=0;i<n;i++){dx=acc[i][0]-cx;dy=acc[i][1]-cy;dz=acc[i][2]-cz;d=Math.sqrt(dx*dx+dy*dy+dz*dz);if(d>rm)rm=d;}
     traj.C=[cx,cy,cz];traj.rMax=rm;
   }
-  function compute(){if(P.mode==='mission')computeMission();else computeOrbit();computeFraming();}
+  function compute(){ traj.hideMoon=false; traj.satTrue=null; traj.fixedFrame=false;
+    if(P.mode==='dest')computeDestination(); else if(P.mode==='mission')computeMission(); else computeOrbit();
+    if(!traj.fixedFrame)computeFraming(); }
   function lastHead(){return traj.sat.length-1;}
 
   // ================= PROJECTION / STYLE =================
@@ -261,7 +340,7 @@ export function createViewer(canvas, config) {
     return function(pt){var X=pt[0]-C[0],Y=pt[1]-C[1],Z=pt[2]-C[2];
       var x=X*cph-Y*sph,y=X*sph+Y*cph,z=Z,yv=y*ct-z*st,zv=y*st+z*ct;return [cx+x*SC,cy-yv*SC,zv];};
   }
-  function satPlot(i){if(P.mode==='mission')return traj.sat[i];var s=traj.sat[i],p=traj.prim[i],m=P.mag;return [p[0]+m*(s[0]-p[0]),p[1]+m*(s[1]-p[1]),p[2]+m*(s[2]-p[2])];}
+  function satPlot(i){if(P.mode==='mission'||P.mode==='dest')return traj.sat[i];var s=traj.sat[i],p=traj.prim[i],m=P.mag;return [p[0]+m*(s[0]-p[0]),p[1]+m*(s[1]-p[1]),p[2]+m*(s[2]-p[2])];}
   // Escort = the base OTV mission launched foff samples earlier, re-timed to rendezvous with the REAL Moon.
   // Every sample uses ONE formula:   pos = R_fa(s) + w·(moon[idx+foff] − R_fa(moon[idx]))
   //   • R_fa(s)                     the base path flat-rotated by the epoch angle fa (pivots about Earth → convoy fan)
@@ -503,7 +582,7 @@ export function createViewer(canvas, config) {
   function arcIndex(L,cum,hi){var lo=0,h=hi,m;while(lo<h){m=(lo+h)>>1;if(cum[m]<L)lo=m+1;else h=m;}return lo;}
   // Toggleable orbit-phase colours (P.phaseColors). Brand palette — one colour per mission regime:
   // LEO (Earth parking/raise/staging/return) · TLI+TEI (the transfer arcs) · LLO (lunar coil).
-  var PHASE_RGB={LEO:'213,255,90', TLI:'255,85,0', LLO:'92,136,162'};   // lime · Blink orange · steel blue (#5C88A2)
+  var PHASE_RGB={LEO:'213,255,90', GTO:'251,149,97', GEO:'171,181,180', TLI:'255,85,0', LLO:'92,136,162'};   // brand: solar · mars-soft · faring-300 · mars · steel blue
   function trailPaint(c,pts,head,total,rgb,k,full,occ,env,grow,cols,wrapped){env=env==null?1:env;c.lineWidth=0.85*k*S.lw;c.lineJoin='round';c.lineCap='round';var i,al,cur,prev;
     var sc=cols?function(idx){return cols[idx]||rgb;}:function(){return rgb;};   // per-sample phase colour, else the single trail colour
     if(full){for(i=1;i<=total;i++){if(occ&&(occ(pts[i])||occ(pts[i-1])))continue;c.strokeStyle='rgba('+sc(i)+',0.5)';c.beginPath();c.moveTo(pts[i-1][0],pts[i-1][1]);c.lineTo(pts[i][0],pts[i][1]);c.stroke();}return;}
@@ -548,23 +627,23 @@ export function createViewer(canvas, config) {
     var tw=c.measureText(text).width, tx=x+ux*px, ty=labelSlot(ux<0?tx-tw:tx, y+uy*px, tw, lf);
     c.shadowColor='rgba(0,0,0,0.82)';c.shadowBlur=4;c.fillStyle='rgba('+rgb+',0.96)';c.fillText(text, tx, ty);c.restore(); }
   function paint(c,W,H,head,phi,o){
-    o=o||{};renderPhi=phi;labelBoxes.length=0;var k=skf(W,H)*zoom,kl=skf(W,H),mk=kl*markScale,lf=Math.max(9,Math.min(15,Math.round(11*kl*Math.sqrt(markScale)*labelScale))),total=lastHead();if(!o.transparent){fillBg(c,W,H);bgDepth(c,W,H);bgDither(c,W,H);drawStars(c,W,H,phi);}   // k = bodies (·zoom); kl = strokes (constant); mk = dot markers (constant · markScale); lf = label font px
+    o=o||{};renderPhi=phi;labelBoxes.length=0;var k=skf(W,H)*zoom,kl=skf(W,H),mk=kl*markScale,lf=Math.max(9,Math.min(15,Math.round(11*kl*Math.sqrt(markScale)*labelScale))),total=lastHead();if(!o.transparent){fillBg(c,W,H);bgDepth(c,W,H);bgDither(c,W,H);drawStars(c,W,H,phi);}else c.clearRect(0,0,W,H);   // transparent still has to clear, or a live loop stacks trails forever   // k = bodies (·zoom); kl = strokes (constant); mk = dot markers (constant · markScale); lf = label font px
     var pr=projector(W,H,phi),sCam=sunCam(phi),i,e;
     if(P.showMoon){c.strokeStyle='rgba('+hexRGB(S.ref)+','+S.refop+')';c.lineWidth=1*kl*S.lw;c.beginPath();
       for(i=0;i<=total;i++){e=pr(traj.moon[i]);if(i===0)c.moveTo(e[0],e[1]);else c.lineTo(e[0],e[1]);}c.stroke();}
     var eP=pr([0,0,0]), mP=pr(traj.moon[head]);
     var SCbody=Math.min(W,H)*0.5/((traj.rMax||aMoon)*1.14)*zoom;                     // projector's linear scale (px per sim-unit)
-    var eR=(P.mode==='mission')?Math.max(3,R_E*SCbody):6.5*k, mR=4*k;                // mission: draw Earth at its TRUE radius so LEO/staging sit above the surface (not swallowed by the icon); orbit-mode keeps the visible icon
+    var eR=(P.mode==='mission'||P.mode==='dest')?Math.max(3,R_E*SCbody):6.5*k, mR=traj.hideMoon?0:4*k;                // mission: draw Earth at its TRUE radius so LEO/staging sit above the surface (not swallowed by the icon); orbit-mode keeps the visible icon
     function occ(p){var dx=p[0]-eP[0],dy=p[1]-eP[1];
       if(dx*dx+dy*dy<eR*eR*0.82 && p[2]<eP[2])return true;
       dx=p[0]-mP[0];dy=p[1]-mP[1];return (dx*dx+dy*dy<mR*mR*0.82 && p[2]<mP[2]);}
     bodyOrDot(c,eP[0],eP[1],'earth',eR,S.earth,16*k*S.glow,k,'#b7ccff',sCam);
     if(labeled('earth'))drawLabel(c,eP[0],eP[1],'Earth',eR+10,lf);
     var spts=[];for(i=0;i<=total;i++)spts.push(pr(satPlot(i)));
-    var trailCols=(P.phaseColors&&P.mode==='mission'&&traj.tel)?traj.tel.map(function(t){return (t&&PHASE_RGB[t.ph])||hexRGB(S.sat);}):null;   // per-phase brand colours when P.phaseColors on (mission only)
+    var trailCols=(P.phaseColors&&(P.mode==='mission'||P.mode==='dest')&&traj.tel)?traj.tel.map(function(t){return (t&&PHASE_RGB[t.ph])||hexRGB(S.sat);}):null;   // per-phase brand colours when P.phaseColors on (mission only)
     if(P.showTrail)trailPaint(c,spts,head,total,hexRGB(S.sat),kl,o.full,occ,o.env,o.grow,trailCols,o.wrapped);   // kl → constant trail thickness
-    bodyOrDot(c,mP[0],mP[1],'moon',mR,S.moon,8*k*S.glow,k,'#eef2f8',sCam);
-    if(labeled('moon'))drawLabel(c,mP[0],mP[1],'Moon',mR+10,lf);
+    if(!traj.hideMoon){ bodyOrDot(c,mP[0],mP[1],'moon',mR,S.moon,8*k*S.glow,k,'#eef2f8',sCam);
+      if(labeled('moon'))drawLabel(c,mP[0],mP[1],'Moon',mR+10,lf); }
     if(P.showSats){var j,A,bp,rad,inc,ang,uu,asp;for(j=0;j<AMBS.length;j++){A=AMBS[j];
       if(A.body===0){bp=[0,0,0];rad=STAGE_R;inc=P.inc*DEG;}
       else{bp=traj.moon[head];rad=P.mag*(R_M+(P.mode==='mission'?P.lloAlt:P.alt));inc=(P.mode==='mission'?P.lloInc:P.inc)*DEG;}
@@ -616,7 +695,7 @@ export function createViewer(canvas, config) {
     c.fillStyle=hg;c.beginPath();c.arc(sh[0],sh[1],db,0,7);c.fill();c.globalCompositeOperation='source-over';
     bodyOrDot(c,sh[0],sh[1],'sat',MARK.drone*mk,S.sat,MARK.drone*2*mk*S.glow,mk);c.restore();   // drone ship size = MARK.drone · markScale
     if(labeled('otv'))drawLabel(c,sh[0],sh[1],'OTV',MARK.drone*mk+10,lf);   // OTV = the orbital transfer vehicle
-    if(orbitLabels && P.mode==='mission' && traj.orbitTags){                 // phase tags on the arcs, each pushed out from its home body
+    if(orbitLabels && (P.mode==='mission'||P.mode==='dest') && traj.orbitTags){                 // phase tags on the arcs, each pushed out from its home body
       var OT=traj.orbitTags,oi,g,ap,home,col;
       for(oi=0;oi<OT.length;oi++){g=OT[oi];
         if(g.ph==='MOON'){ if(!P.showMoon)continue; ap=pr(traj.moon[g.i]); home=eP; col=hexRGB(S.ref); }
@@ -627,7 +706,7 @@ export function createViewer(canvas, config) {
 
   // ================= SIZING / LOOP =================
   function drawMs(){return Math.max(2000,P.animDur*1000);}
-  function drawFrame(head,phi,full,env,grow){ telHead=head; paint(ctx,W,H,head,phi,{transparent:false,full:full,env:env,grow:grow}); }
+  function drawFrame(head,phi,full,env,grow){ telHead=head; paint(ctx,W,H,head,phi,{transparent:transparent,full:full,env:env,grow:grow}); }
   function staticFull(){ drawFrame(lastHead(), camYaw, true); }
   // Paint one frame into an arbitrary 2D context at an arbitrary head/phi (drives studio PNG + video export).
   // opts.zoom / panX / panY override the camera for this frame only (animated push-back); opts.launch gates the escorts.
@@ -641,10 +720,10 @@ export function createViewer(canvas, config) {
     finally{ zoom=z0; panX=px0; panY=py0; } }
 
   var playing = !reduce, t0=null, rafId=null;
-  function frame(now){ if(t0===null)t0=now; NOW=now; camPhi=camYaw+S.drift*Math.sin(now*CAM_W);
+  function frame(now){ if(t0===null)t0=now; NOW=now; camPhi=camYaw+S.drift*Math.sin(now*CAM_W);   // growTrail: head starts at 0 each loop, so the path draws itself
     var total=lastHead(), ph=((now-t0)/drawMs())%1; if(ph<0)ph+=1;
     var head=Math.max(1,Math.min(total,Math.round(ph*total)));
-    drawFrame(head,camPhi,false);
+    drawFrame(head,camPhi,false,null,growTrail);
     if(now-lastTel>=TEL_MS){ lastTel=now; fireTelemetry(head); }   // throttled telemetry (~8 Hz)
     if(playing) rafId=raf(frame); }
   function play(){ if(playing && rafId!=null) return; playing=true; t0=null; rafId=raf(frame); }
@@ -666,12 +745,12 @@ export function createViewer(canvas, config) {
   function fireCamera(){ if(onCamera) onCamera({tilt:S.tilt, yaw:camYaw, zoom:zoom, panX:panX, panY:panY}); }
   // ---- telemetry: real mission state (vis-viva units) for a host HUD; mission mode only. All calcs live here. ----
   function telemetry(head){
-    var t=traj.tel; if(P.mode!=='mission'||!t||!t.length) return null;
+    var t=traj.tel; if((P.mode!=='mission'&&P.mode!=='dest')||!t||!t.length) return null;
     var n=t.length-1, h=Math.max(0,Math.min(n,Math.round(head||0))), r=t[h];
     var mu=r.body==='moon'?muM:muE, R=r.body==='moon'?R_M:R_E;
     var v=Math.sqrt(Math.max(0,mu*(2/r.r-1/r.a)));                    // vis-viva speed, km/s
     // real spacecraft position: earth-phase samples are true; in LLO divide the coil offset back out of the magnified render
-    var mw=traj.moon[h], sw=traj.sat[h], sx,sy,sz;
+    var mw=traj.moon[h], sw=(traj.satTrue||traj.sat)[h], sx,sy,sz;
     if(r.body==='moon'){ var mg=P.mag||1; sx=mw[0]+(sw[0]-mw[0])/mg; sy=mw[1]+(sw[1]-mw[1])/mg; sz=mw[2]+(sw[2]-mw[2])/mg; }
     else { sx=sw[0]; sy=sw[1]; sz=sw[2]; }
     var dMoon=Math.hypot(sx-mw[0],sy-mw[1],sz-mw[2]);                 // centre-to-centre, km
@@ -745,6 +824,8 @@ export function createViewer(canvas, config) {
       if(next.labels!=null) labels=!!next.labels;
       if(next.labelSet!==undefined) labelSet=next.labelSet||null;
       if(next.orbitLabels!=null) orbitLabels=!!next.orbitLabels;
+      if(next.transparent!=null) transparent=!!next.transparent;
+      if(next.growTrail!=null) growTrail=!!next.growTrail;
       if(next.recompute) compute();
       if(!playing) staticFull(); },
     play: play,
