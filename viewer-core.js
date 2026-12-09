@@ -332,11 +332,13 @@ export function createViewer(canvas, config) {
           // out and back before the vehicle leaves.
           {k:'gto',inc:0,m0:1,half:1,ph:'GTO',label:'Transfer back to LEO',   w:1},
           {k:'leo',inc:0,laps:1,  ph:'LEO',label:'LEO',                       w:1},
-          // 1.5 laps: the whole ellipse gets drawn and the run ENDS AT APOGEE, out at the right
-          // edge, which is where you want the vehicle to come to rest. Drop this to 1 and it
-          // finishes at the perigee the first LEO arc starts from, closing the tour into a ring
-          // that can cycle forever — the loop point then being no more visible than any other weld.
-          {k:'tli',inc:0,laps:1.5,ph:'TLI',label:'Trans-lunar injection',     w:1}]
+          // ONE lap: ν sweeps 0→2π, so the whole ellipse is drawn and the run ENDS BACK AT
+          // PERIGEE — out to lunar distance and home again, coming to rest beside Earth. That
+          // point is also exactly where the first LEO arc begins, (-6821,0), so the tour is a
+          // closed ring: flip the host to cycle:true and it will loop forever with the loop point
+          // no more visible than any other weld. Take it to 1.5 to finish at apogee instead,
+          // parked out at the right edge, which no longer closes.
+          {k:'tli',inc:0,laps:1,  ph:'TLI',label:'Trans-lunar injection',     w:1}]
   };
   function computeDestination(){
     var dest=DEST_ARCS[P.dest]?P.dest:'leo', spec=DEST_ARCS[dest], W_ARG=Math.PI;
@@ -383,15 +385,15 @@ export function createViewer(canvas, config) {
         pk=remap(keplerPos(sh0.a,sh0.e,inc0,0,W_ARG,nuOfE(Ek,sh0.e)));
         if(prev){dx=pk[0]-prev[0];dy=(pk[1]-prev[1])*CT-(pk[2]-prev[2])*ST_;L+=Math.sqrt(dx*dx+dy*dy);}
         Es.push(Ek); cum.push(L); prev=pk; }
-      arcs.push({A:A0,sh:sh0,inc:inc0,M0:Ma,M1:Mb,Es:Es,cum:cum,L:L,wl:L*(A0.w==null?1:A0.w)});
+      arcs.push({A:A0,sh:sh0,inc:inc0,M0:Ma,M1:Mb,Es:Es,cum:cum,L:L,wl:L});   // samples are allocated by LENGTH alone: resolution should not depend on a pacing dial
       sumWL+=arcs[i].wl; }
     // Pass 2 resamples each arc at equal length along what is actually drawn.
-    var sTrue=[], tel=[], burns=[], tRun=0;
+    var sTrue=[], tel=[], burns=[], wArr=[], tRun=0;
     for(i=0;i<arcs.length;i++){
       var ar=arcs[i], A=ar.A, sh=ar.sh,
           st=Math.max(60,Math.round(N*ar.wl/sumWL)),
           dur=periodDays(sh.a,muE)*(A.half?0.5:A.laps),                      // REAL duration → telemetry t only; screen pacing is the sample spacing above
-          q=0, E, nu, target, c0, c1, f;
+          q=0, E, nu, target, c0, c1, f, aw=(A.w==null?1:A.w);
       if(i>0)burns.push({i:sTrue.length,label:A.ph});
       // Intermediate arcs stop one sample SHORT of their end: the next arc starts on exactly that
       // point, so skipping it is what makes the weld seamless rather than doubled. The LAST arc has
@@ -405,11 +407,43 @@ export function createViewer(canvas, config) {
         E=ar.Es[q]+(ar.Es[q+1]-ar.Es[q])*f;                                  // interpolate the PARAMETER, then re-evaluate the conic, so every sample sits exactly on the orbit
         nu=nuOfE(E,sh.e);
         sTrue.push(keplerPos(sh.a,sh.e,ar.inc,0,W_ARG,nu));
+        wArr.push(aw);
         tel.push({ph:A.ph,label:A.label,body:'earth',r:sh.a*(1-sh.e*sh.e)/(1+sh.e*Math.cos(nu)),a:sh.a,e:sh.e,nu:nu,
                   t:tRun+(E-sh.e*Math.sin(E)-ar.M0)/(ar.M1-ar.M0)*dur});}    // M = E − e·sin E, and M0 == ar.M0 because ar.M0 is a multiple of π
       tRun+=dur;}
     var moonPt=remap([R_TLI,0,0]), drawn=[], moon=[], prim=[];                // the lunar arc ends exactly here, so the Moon sits on its apogee
     for(i=0;i<sTrue.length;i++){drawn.push(remap(sTrue[i]));moon.push(moonPt);prim.push([0,0,0]);}
+    // SCREEN PACING, kept separate from sample spacing. The samples above are evenly spaced, so
+    // stepping one per tick would move the vehicle at a dead constant speed — and that reads as
+    // mechanical, because an orbit visibly accelerates into the body it is falling around. So head
+    // is advanced through a progress table instead: each sample is given a slice of screen time of
+    // ds / v^SPD_EXP, with v the true orbital speed from vis-viva. Spacing now governs resolution
+    // only, and this governs speed only; conflating the two is what forced one to be wrong.
+    // SPD_EXP compresses the dynamic range. 1 is the real profile — on the lunar ellipse that is
+    // 60:1 between perigee and apogee, violent enough to be useless and it eats the whole clock.
+    // 0 is constant speed. 0.5 keeps the SHAPE of real motion at about 8:1.
+    // It also settles the burns. Speed genuinely steps at a burn, because that is what a burn is,
+    // but the step is now the physical ratio raised to SPD_EXP: GTO apogee into GEO is a real 1.9×,
+    // which lands at 1.4× on screen. Pacing each arc by an arbitrary weight made that join a 6×
+    // lurch, which is the step that was visible — far larger than the burn it was standing in for.
+    // A's w survives here as a dwell multiplier, affecting time only, never resolution.
+    var SPD_EXP=0.5, SMOOTH=40, dts=[0], sm=[0], prog=[0], acc=0, vA, dsx, dsy, j2, a2, b2, w2;
+    for(i=1;i<drawn.length;i++){
+      dsx=drawn[i][0]-drawn[i-1][0];
+      dsy=(drawn[i][1]-drawn[i-1][1])*CT-(drawn[i][2]-drawn[i-1][2])*ST_;
+      vA=Math.sqrt(Math.max(1e-9,muE*(2/tel[i].r-1/tel[i].a)));
+      dts.push(Math.sqrt(dsx*dsx+dsy*dsy)/Math.pow(vA,SPD_EXP)*wArr[i]); }
+    // A burn is instantaneous, so the speed either side of one genuinely steps — honest, but it
+    // lands as a jolt in the middle of a glide. Blurring the time slices over a short window turns
+    // each step into a quick ramp: the vehicle is seen to GATHER speed through the burn instead of
+    // changing it between two frames. The window spans a couple of percent of the run, so it never
+    // smears the shape of the orbital motion itself, only the discontinuities in it.
+    for(i=1;i<dts.length;i++){ a2=Math.max(1,i-SMOOTH); b2=Math.min(dts.length-1,i+SMOOTH); w2=0;
+      for(j2=a2;j2<=b2;j2++) w2+=dts[j2];
+      sm.push(w2/(b2-a2+1)); }
+    for(i=1;i<sm.length;i++){ acc+=sm[i]; prog.push(acc); }
+    if(acc>0)for(i=0;i<prog.length;i++)prog[i]/=acc;
+    traj.prog=prog;
     traj.sat=drawn; traj.satTrue=sTrue; traj.tel=tel; traj.moon=moon; traj.prim=prim; traj.burns=burns;
     traj.hideMoon=true;                                                       // no Moon in this mode: the strip draws ORBITS, and a body parked at the apogee just reads as scenery
     traj.orbitTags=buildOrbitTags(tel,moon);
@@ -439,10 +473,16 @@ export function createViewer(canvas, config) {
     for(i=0;i<n;i++){dx=acc[i][0]-cx;dy=acc[i][1]-cy;dz=acc[i][2]-cz;d=Math.sqrt(dx*dx+dy*dy+dz*dz);if(d>rm)rm=d;}
     traj.C=[cx,cy,cz];traj.rMax=rm;
   }
-  function compute(){ traj.hideMoon=false; traj.satTrue=null; traj.fixedFrame=false;
+  function compute(){ traj.hideMoon=false; traj.satTrue=null; traj.fixedFrame=false; traj.prog=null;
     if(P.mode==='dest')computeDestination(); else if(P.mode==='mission')computeMission(); else computeOrbit();
     if(!traj.fixedFrame)computeFraming(); }
   function lastHead(){return traj.sat.length-1;}
+  // Screen progress 0..1 → sample index, for modes that pace by a progress table rather than by
+  // counting samples. Without one, head is just a fraction of the sample count.
+  function progAt(f){ var pr=traj.prog, lo=0, hi=pr.length-1, mid;
+    if(f<=0)return 0; if(f>=1)return hi;
+    while(lo<hi-1){ mid=(lo+hi)>>1; if(pr[mid]<=f)lo=mid; else hi=mid; }
+    return lo; }
 
   // ================= PROJECTION / STYLE =================
   function hexRGB(h){h=(h||'#000000').replace('#','');if(h.length===3)h=h[0]+h[0]+h[1]+h[1]+h[2]+h[2];
@@ -824,7 +864,8 @@ export function createViewer(canvas, config) {
   // head may run past one loop (cycle mode): wrap it and tell paint the trail is whole, the same
   // way renderFrameFn does for long video exports. Everything downstream indexes the sample arrays
   // by head, so an unwrapped head reads off the end of traj.moon and throws.
-  function drawFrame(head,phi,full,env,grow){ var total=lastHead(), wrapped=head>total; if(wrapped) head=head%total;
+  function drawFrame(head,phi,full,env,grow,wrap){ var total=lastHead(), wrapped=(wrap!=null?!!wrap:head>total);
+    if(head>total) head=head%total;                                     // head may run past one loop in cycle mode; paint indexes the sample arrays by it
     telHead=head; paint(ctx,W,H,head,phi,{transparent:transparent,full:full,env:env,grow:grow,wrapped:wrapped}); }
   function staticFull(){ drawFrame(lastHead(), camYaw, true); }
   // Paint one frame into an arbitrary 2D context at an arbitrary head/phi (drives studio PNG + video export).
@@ -841,13 +882,14 @@ export function createViewer(canvas, config) {
   var playing = !reduce, t0=null, rafId=null, doneFired=false;
   function frame(now){ if(t0===null)t0=now; NOW=now; camPhi=camYaw+S.drift*Math.sin(now*CAM_W);   // growTrail: the head starts at 0, so the path draws itself; in cycle mode it then runs past one loop and the trail stays whole
     var total=lastHead(), raw=(now-t0)/drawMs(); if(raw<0)raw=0;
-    var ended=playOnce&&raw>=1, head;
-    if(playOnce)        head=Math.max(1,Math.min(total,Math.round(Math.min(1,raw)*total)));
-    else if(cycleTrail) head=Math.max(1,Math.round(raw*total));                      // deliberately unclamped — drawFrame wraps it and flags the trail whole
-    else                head=Math.max(1,Math.min(total,Math.round(((raw%1)+1)%1*total)));
-    drawFrame(head,camPhi,false,envLive,growTrail);
-    var h=head>total?head%total:head;                                                // telemetry indexes the sample arrays, so it needs the wrapped head
-    if(ended||now-lastTel>=TEL_MS){ lastTel=now; fireTelemetry(h); }   // throttled telemetry (~8 Hz); the final frame always emits
+    var ended=playOnce&&raw>=1, f, wrap=false, head;
+    if(playOnce)        f=raw>1?1:raw;
+    else if(cycleTrail){ f=raw%1; wrap=raw>=1; }                                     // past one loop: the trail stays whole instead of rebuilding from empty
+    else                f=((raw%1)+1)%1;
+    head=traj.prog?progAt(f):Math.round(f*total);                                    // a progress table paces by screen time; without one, by sample count
+    if(head<1)head=1; if(head>total)head=total;
+    drawFrame(head,camPhi,false,envLive,growTrail,wrap);
+    if(ended||now-lastTel>=TEL_MS){ lastTel=now; fireTelemetry(head); }   // throttled telemetry (~8 Hz); the final frame always emits
     if(raw>=1&&onDone&&!doneFired){ doneFired=true; onDone(); }        // first pass complete — fires whether it then stops or keeps cycling
     // Stop WITHOUT pause(): pause() repaints via staticFull(), which draws the trail in 'full'
     // style and would visibly restyle the picture at the moment it comes to rest.
